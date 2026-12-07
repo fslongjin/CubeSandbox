@@ -23,12 +23,16 @@ import (
 type Identity struct {
 	PID       int    `json:"pid"`
 	StartTime uint64 `json:"start_time"`
+	// Reapable is true only when this start time was already durable before the
+	// observation. A start time read from whoever holds the PID now is not proof.
+	Reapable bool `json:"reapable,omitempty"`
 }
 
 type Candidate struct {
 	PID      int       `json:"pid"`
 	Source   string    `json:"source"`
 	Trusted  bool      `json:"trusted"`
+	Reapable bool      `json:"reapable,omitempty"`
 	Identity *Identity `json:"identity,omitempty"`
 }
 
@@ -45,8 +49,9 @@ type Record struct {
 	Namespace string `json:"namespace"`
 	RequestID string `json:"request_id"`
 	Preparing bool   `json:"preparing"`
-	// The on-disk boolean is retained for compatibility with existing journals.
-	Allocation AllocationState `json:"allocation_started,omitempty"`
+	// AllocationStarted is persisted before the create workflow can replace a
+	// row or acquire resources. A crash before this marker must not run Destroy.
+	AllocationStarted bool `json:"allocation_started,omitempty"`
 	// Recovery is opaque caller metadata needed after the original row is gone.
 	Recovery json.RawMessage `json:"recovery,omitempty"`
 	// Completed is durable before journal removal, so a failed unlink/fsync
@@ -76,9 +81,27 @@ type journalStore interface {
 	remove(string) error
 }
 
+// PersistError is a journal write failure safe to return to a client.
+// Error is a stable sentence; Unwrap retains the host path for node logs.
+type PersistError struct{ Err error }
+
+func (e *PersistError) Error() string {
+	if e == nil || e.Err == nil {
+		return "failed to persist resume rollback state"
+	}
+	return "failed to persist resume rollback state: " + e.Err.Error()
+}
+func (e *PersistError) Unwrap() error { return e.Err }
+
+func persistErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &PersistError{Err: err}
+}
+
 type Coordinator struct {
-	blocked      map[string]bool // immutable quarantined filename hashes
-	unidentified int             // archived files that cannot identify a sandbox
+	blocked map[[sha256.Size]byte]struct{} // immutable quarantined filename hashes
 	// Journal I/O is serialized by ID shard, independently of the task index.
 	shards [256]sync.Mutex
 	mu     sync.Mutex
@@ -124,15 +147,17 @@ func New(dir string, opts Options) (*Coordinator, error) {
 	if opts.SlowInterval <= 0 {
 		opts.SlowInterval = 10 * time.Minute
 	}
-	c := &Coordinator{tasks: make(map[string]*Task), blocked: make(map[string]bool), opts: opts}
+	c := &Coordinator{tasks: make(map[string]*Task), blocked: make(map[[sha256.Size]byte]struct{}), opts: opts}
 	var quarantine func(string, error)
 	if opts.QuarantineCorrupt {
 		quarantine = func(name string, err error) {
-			hash, valid := journalFilenameHash(name)
-			if !valid {
-				c.unidentified++
-			} else {
-				c.blocked[hash] = true
+			if hash, valid := journalFilenameHash(name); valid {
+				raw, decErr := hex.DecodeString(hash)
+				if decErr == nil && len(raw) == sha256.Size {
+					var key [sha256.Size]byte
+					copy(key[:], raw)
+					c.blocked[key] = struct{}{}
+				}
 			}
 			if opts.OnDriverError != nil {
 				opts.OnDriverError(err)
@@ -174,23 +199,9 @@ func (c *Coordinator) lockID(id string) func() {
 	return mu.Unlock
 }
 
-// Prepare must succeed before allocating resources for a same-ID resume.
-func (c *Coordinator) Prepare(id, namespace, requestID string) (*Task, error) {
-	return c.PrepareWithRecovery(id, namespace, requestID, nil)
-}
-
-// PrepareWithRecovery commits caller-owned recovery data with the intent,
-// before resource allocation can remove the original metadata.
-func (c *Coordinator) PrepareWithRecovery(id, namespace, requestID string, recovery json.RawMessage) (*Task, error) {
-	return c.prepare(id, namespace, requestID, recovery, AllocationUnknown)
-}
-
-// PrepareCreate records that this create has not allocated anything yet.
-func (c *Coordinator) PrepareCreate(id, namespace, requestID string, recovery json.RawMessage) (*Task, error) {
-	return c.prepare(id, namespace, requestID, recovery, AllocationNotStarted)
-}
-
-func (c *Coordinator) prepare(id, namespace, requestID string, recovery json.RawMessage, allocation AllocationState) (*Task, error) {
+// Prepare commits the resume intent and any caller-owned recovery data before
+// resource allocation can remove the original metadata. Allocation has not started.
+func (c *Coordinator) Prepare(id, namespace, requestID string, recovery json.RawMessage) (*Task, error) {
 	if id == "" {
 		return nil, errors.New("empty rollback sandbox ID")
 	}
@@ -199,9 +210,9 @@ func (c *Coordinator) prepare(id, namespace, requestID string, recovery json.Raw
 	if c.Pending(id) {
 		return nil, fmt.Errorf("rollback for %s is pending", id)
 	}
-	r := Record{Version: 1, ID: id, Namespace: namespace, RequestID: requestID, Preparing: true, Recovery: slices.Clone(recovery), Allocation: allocation}
+	r := Record{Version: 1, ID: id, Namespace: namespace, RequestID: requestID, Preparing: true, Recovery: slices.Clone(recovery)}
 	if err := c.store.save(r); err != nil {
-		return nil, err
+		return nil, persistErr(err)
 	}
 	t := &Task{id: r.ID, owner: c, record: r}
 	t.preparing.Store(true)
@@ -213,13 +224,14 @@ func (c *Coordinator) prepare(id, namespace, requestID string, recovery json.Raw
 }
 
 func (c *Coordinator) Quarantined(id string) bool {
-	hash := sha256.Sum256([]byte(id))
-	return c.blocked[hex.EncodeToString(hash[:])]
+	if len(c.blocked) == 0 {
+		return false
+	}
+	_, ok := c.blocked[sha256.Sum256([]byte(id))]
+	return ok
 }
 
-func (c *Coordinator) QuarantinedCount() int {
-	return len(c.blocked) + c.unidentified
-}
+func (c *Coordinator) QuarantinedCount() int { return len(c.blocked) }
 
 func (c *Coordinator) Pending(id string) bool { return c.Quarantined(id) || c.Task(id) != nil }
 
@@ -277,14 +289,42 @@ func (t *Task) Remember(e Evidence) (Evidence, error) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, id := range t.record.Evidence.Identities {
-		if !slices.Contains(e.Identities, id) {
-			e.Identities = append(e.Identities, id)
-		}
-	}
+	e.Identities = mergeIdentities(e.Identities, t.record.Evidence.Identities)
 	t.record.Evidence = cloneEvidence(e)
 	err := t.owner.store.save(t.record)
 	return cloneEvidence(t.record.Evidence), err
+}
+
+// mergeIdentities unions by (PID, StartTime). Reapable is sticky: a trusted
+// source may promote an identity, and a weaker copy cannot demote it.
+func mergeIdentities(next, prev []Identity) []Identity {
+	type key struct {
+		pid   int
+		start uint64
+	}
+	index := make(map[key]int, len(next)+len(prev))
+	out := make([]Identity, 0, len(next)+len(prev))
+	add := func(id Identity) {
+		k := key{id.PID, id.StartTime}
+		if i, ok := index[k]; ok {
+			if id.Reapable {
+				out[i].Reapable = true
+			}
+			return
+		}
+		index[k] = len(out)
+		out = append(out, id)
+	}
+	for _, id := range next {
+		add(id)
+	}
+	for _, id := range prev {
+		add(id)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // BeginAllocation must commit before the create workflow can replace a row
@@ -298,9 +338,9 @@ func (t *Task) BeginAllocation() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	r := t.record
-	r.Allocation = AllocationStarted
+	r.AllocationStarted = true
 	if err := t.owner.store.save(r); err != nil {
-		return err
+		return persistErr(err)
 	}
 	t.record = r
 	return nil
@@ -321,8 +361,18 @@ func (c *Coordinator) Activate(id string) error {
 	err := c.store.save(t.record)
 	t.mu.Unlock()
 	unlock()
+	c.mu.Lock()
+	c.publishTasks()
+	c.mu.Unlock()
 	c.start(t, false)
 	return err
+}
+
+// AllocationStarted reports whether the create workflow was entered.
+func (t *Task) AllocationStarted() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.record.AllocationStarted
 }
 
 // Complete durably commits success before removing the journal. A failure to
@@ -348,7 +398,7 @@ func (c *Coordinator) Complete(t *Task) error {
 	completed.Preparing = false
 	if err := c.store.save(completed); err != nil {
 		t.mu.Unlock()
-		return fmt.Errorf("persist rollback completion: %w", err)
+		return persistErr(err)
 	}
 	t.record = completed
 	t.mu.Unlock()
@@ -425,8 +475,7 @@ func (c *Coordinator) execute(t *Task, done chan struct{}) {
 		if err != nil && c.opts.Context.Err() != nil {
 			err = Defer(err)
 		}
-		var d deferred
-		if err != nil && !errors.As(err, &d) {
+		if err != nil && !IsDeferred(err) {
 			// Pin ownership across failure bookkeeping just as Remember does:
 			// a retired attempt must not recreate or overwrite a newer journal.
 			unlock := c.lockID(t.id)
@@ -455,10 +504,13 @@ func (c *Coordinator) execute(t *Task, done chan struct{}) {
 		close(done)
 		t.mu.Unlock()
 	}()
+	if !c.Current(t) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(c.opts.Context, c.opts.Timeout)
 	defer cancel()
 	r := t.Snapshot()
-	if r.Allocation != AllocationNotStarted {
+	if r.AllocationStarted {
 		err = c.opts.Execute(ctx, t)
 	}
 	if err == nil {
@@ -501,8 +553,47 @@ func (c *Coordinator) Run() {
 
 // Called under c.mu, except during construction before the object is published.
 func (c *Coordinator) publishTasks() {
-	c.index.Store(maps.Clone(c.tasks))
+	snap := maps.Clone(c.tasks)
+	c.index.Store(snap)
 	if c.opts.OnPending != nil {
-		c.opts.OnPending(len(c.tasks))
+		n := 0
+		for _, t := range snap {
+			if t != nil && !t.preparing.Load() {
+				n++
+			}
+		}
+		c.opts.OnPending(n)
 	}
+}
+
+// IsDeferred reports a scheduling delay that must not consume the cleanup budget.
+// Every joined child has to be deferred; one real failure is not hidden.
+func IsDeferred(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch e := err.(type) {
+	case deferred:
+		return true
+	case interface{ WrappedErrors() []error }:
+		return allDeferred(e.WrappedErrors())
+	case interface{ Unwrap() []error }:
+		return allDeferred(e.Unwrap())
+	case interface{ Unwrap() error }:
+		return IsDeferred(e.Unwrap())
+	default:
+		return false
+	}
+}
+
+func allDeferred(children []error) bool {
+	if len(children) == 0 {
+		return false
+	}
+	for _, child := range children {
+		if !IsDeferred(child) {
+			return false
+		}
+	}
+	return true
 }

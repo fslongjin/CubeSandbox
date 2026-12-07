@@ -123,6 +123,11 @@ func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err
 	} else {
 		var getErr error
 		sb, getErr = l.cubeboxManger.Get(ctx, sandBoxID)
+		if getErr == nil && opts.Rollback != nil && sb != nil && sb.SandboxID != sandBoxID && sb.ID != sandBoxID {
+			// Prefix lookup must not destroy a different sandbox.
+			getErr = utils.ErrorKeyNotFound
+			sb = nil
+		}
 		if getErr != nil {
 			if errors.Is(getErr, utils.ErrorKeyNotFound) {
 				if opts.Rollback != nil {
@@ -594,7 +599,12 @@ func (l *local) stopTask(ctx context.Context, container containerd.Container) (e
 			}
 			// The shim did not take the signal. Reap its host process so
 			// the disconnect callback starts, then Delete joins that callback.
-			l.reapShimProcess(ctx, id)
+			// Rollback may signal only an identity whose start time was already durable.
+			if dc, _ := ctx.Value(workflow.KDestroyContext).(*workflow.DestroyContext); dc != nil && dc.Rollback != nil {
+				reapVerifiedRollback(ctx, dc)
+			} else {
+				l.reapShimProcess(ctx, id)
+			}
 		}
 	}
 

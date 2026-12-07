@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 )
 
 // resolveShimBundles resolves the on-disk bundle of each shim belonging to a
@@ -31,6 +32,9 @@ var resolveShimBundles = (*local).shimBundlePaths
 // Tests can model transient /proc read failures without depending on host
 // permissions; liveness checks still use the captured process identity.
 var readRuntimeProcessIdentity = utils.ReadProcessIdentity
+
+// reapProcessIdentity is the only signal path for a rollback. Tests replace it.
+var reapProcessIdentity = utils.ReapProcessIdentity
 
 // runtimeReapWait bounds the wait after SIGKILL. The caller's context is
 // already canceled, so this cannot reuse it.
@@ -154,7 +158,10 @@ type sandboxRuntimeEvidence struct {
 	// Keep the source and any captured identity so rollback retries can
 	// re-check unresolved processes even after their bundle has been removed.
 	unresolvedPIDs []runtimePIDCandidate
-	spawnIntent    *time.Time
+	// reapable identities were persisted with a start time before this observation.
+	// Freshly read bare PIDs stay in identities so cleanup can wait, but are not signaled.
+	reapable    []utils.ProcessIdentity
+	spawnIntent *time.Time
 	// intentTTL is the window the spawn-intent record may still be inside,
 	// copied from the collecting local so the pending/really-stuck decision
 	// travels with the evidence instead of being re-derived by a caller that
@@ -328,6 +335,7 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 			// either direction and provenance no longer matters.
 			c.identity = &identity
 			c.trusted = true
+			c.reapable = true
 		}
 		candidates = append(candidates, c)
 	}
@@ -354,11 +362,9 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 	}
 
 	seen := map[int]struct{}{}
+	aliveStart := map[int]uint64{}
 	for _, c := range candidates {
 		if c.pid <= 1 || c.pid == os.Getpid() {
-			continue
-		}
-		if _, ok := seen[c.pid]; ok {
 			continue
 		}
 		if c.identity == nil {
@@ -373,8 +379,8 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 				continue
 			}
 		}
-		seen[c.pid] = struct{}{}
 
+		fresh := c.identity == nil
 		identity := c.identity
 		if identity == nil {
 			id, err := readRuntimeProcessIdentity(c.pid)
@@ -382,6 +388,10 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 				if os.IsNotExist(err) {
 					continue // already exited, nothing to wait for
 				}
+				if _, ok := seen[c.pid]; ok {
+					continue
+				}
+				seen[c.pid] = struct{}{}
 				ev.markUnresolvedPID(c, "pid %d recorded in %s is unreadable: %v", c.pid, c.source, err)
 				continue
 			}
@@ -389,6 +399,10 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 				// A live process we cannot tie to this sandbox. The narrow
 				// TTL does not cover it either: we can see it, so releasing
 				// the sandbox's resources would hand them to a live holder.
+				if _, ok := seen[c.pid]; ok {
+					continue
+				}
+				seen[c.pid] = struct{}{}
 				ev.markUnresolvedPID(c,
 					"pid %d recorded in %s has no start time, so it cannot be shown to be this sandbox's",
 					c.pid, c.source)
@@ -396,18 +410,34 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 			}
 			identity = &id
 		}
+		// A start time read from the current holder is not permission to signal it.
+		reapable := c.reapable && !fresh
 
 		switch identity.Status() {
 		case utils.LivenessGone:
-			// Provably finished — including the case where the pid number now
-			// belongs to someone else entirely.
+			// An exited record must not hide a later identity for the same number.
 		case utils.LivenessUnknown:
+			if _, ok := seen[c.pid]; ok {
+				continue
+			}
+			seen[c.pid] = struct{}{}
 			// Preserve the incarnation we already read; a recycled PID must
 			// not be adopted as the original process on the next attempt.
 			c.identity = identity
 			ev.markUnresolvedPID(c, "pid %d recorded in %s has no verifiable identity", c.pid, c.source)
 		default:
+			if start, ok := aliveStart[c.pid]; ok {
+				if start == identity.StartTime && reapable {
+					appendReapable(&ev, *identity)
+				}
+				continue
+			}
+			aliveStart[c.pid] = identity.StartTime
+			seen[c.pid] = struct{}{}
 			ev.identities = append(ev.identities, *identity)
+			if reapable {
+				appendReapable(&ev, *identity)
+			}
 		}
 	}
 
@@ -444,6 +474,18 @@ type runtimePIDCandidate struct {
 	// trusted means the record's provenance is enough to wait on this pid even
 	// when it carries no start time.
 	trusted bool
+	// reapable means the start time was durable before this observation, so a
+	// pidfd signal cannot adopt a recycled PID.
+	reapable bool
+}
+
+func appendReapable(ev *sandboxRuntimeEvidence, id utils.ProcessIdentity) {
+	for _, cur := range ev.reapable {
+		if cur.Pid == id.Pid && cur.StartTime == id.StartTime {
+			return
+		}
+	}
+	ev.reapable = append(ev.reapable, id)
 }
 
 func sandboxIdentity(sb *cubeboxstore.CubeBox) string {
@@ -640,6 +682,20 @@ func (l *local) waitReplacedSandboxGone(ctx context.Context, sb *cubeboxstore.Cu
 // The bundle pid files are written by the shim about itself. A live pid there
 // is the holder even though the file carries no start time, which is the same
 // trust master already gives those files when collecting evidence.
+func reapVerifiedRollback(ctx context.Context, dc *workflow.DestroyContext) {
+	if dc == nil || dc.Rollback == nil {
+		return
+	}
+	for _, id := range dc.Rollback.Snapshot().Evidence.Identities {
+		if !id.Reapable {
+			continue
+		}
+		if err := reapProcessIdentity(ctx, utils.ProcessIdentity{Pid: id.PID, StartTime: id.StartTime}); err != nil {
+			log.G(ctx).Warnf("reap verified runtime pid %d: %v", id.PID, err)
+		}
+	}
+}
+
 func (l *local) reapShimProcess(ctx context.Context, id string) {
 	if l == nil || l.shims == nil || id == "" {
 		return

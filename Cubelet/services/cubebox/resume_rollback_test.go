@@ -44,7 +44,7 @@ func TestRecoverSkipsResumeRollbackPending(t *testing.T) {
 	store := newMemBoxSet(cb)
 	s, _, _ := newDestroyLifecycleServiceForTest(nil)
 	c := testRollbackCoordinator(t, s, t.TempDir())
-	_, err := c.Prepare(cb.ID, namespaces.Default, "failed-resume")
+	_, err := c.Prepare(cb.ID, namespaces.Default, "failed-resume", nil)
 	require.NoError(t, err)
 	m := newRestartMgr(store)
 	m.bind(s)
@@ -70,7 +70,7 @@ func TestResumeRetryWaitsForFailedAttemptCleanup(t *testing.T) {
 	}
 	req := resumeReplaceRequest(id)
 	req.Annotations[constants.MasterAnnotationPauseSnapshotID] = "snap-original"
-	task, err := c.Prepare(id, namespaces.Default, "first-resume")
+	task, err := c.Prepare(id, namespaces.Default, "first-resume", nil)
 	require.NoError(t, err)
 	ctx := namespaces.WithNamespace(t.Context(), namespaces.Default)
 	ctx = CubeLog.WithRequestTrace(ctx, &CubeLog.RequestTrace{RequestID: "first-resume"})
@@ -109,7 +109,7 @@ func TestResumeRollbackEvidenceRecoversWithoutBundleOrCubeBoxRow(t *testing.T) {
 	s, _, _ := newDestroyLifecycleServiceForTest(nil)
 	dir := t.TempDir()
 	c := testRollbackCoordinator(t, s, dir)
-	task, err := c.Prepare("sandbox", namespaces.Default, "request")
+	task, err := c.Prepare("sandbox", namespaces.Default, "request", nil)
 	require.NoError(t, err)
 	_, err = task.Remember(rollback.Evidence{
 		Identities: []rollback.Identity{{PID: identity.Pid, StartTime: identity.StartTime}},
@@ -144,7 +144,7 @@ func TestRecoveredRollbackWithoutCubeBoxRowKeepsUnknownEvidence(t *testing.T) {
 	s, _, _ := newDestroyLifecycleServiceForTest(nil)
 	dir := t.TempDir()
 	c := testRollbackCoordinator(t, s, dir)
-	task, err := c.Prepare("sandbox-missing-row", namespaces.Default, "request")
+	task, err := c.Prepare("sandbox-missing-row", namespaces.Default, "request", nil)
 	require.NoError(t, err)
 	unknownAge := time.Time{}
 	saved := rollback.Evidence{
@@ -188,7 +188,7 @@ func TestRecoveredRollbackDoesNotAdoptReusedPID(t *testing.T) {
 			s, _, _ := newDestroyLifecycleServiceForTest(nil)
 			dir := t.TempDir()
 			c := testRollbackCoordinator(t, s, dir)
-			task, err := c.Prepare("sandbox", namespaces.Default, "request")
+			task, err := c.Prepare("sandbox", namespaces.Default, "request", nil)
 			require.NoError(t, err)
 			_, err = task.Remember(rollback.Evidence{Identities: []rollback.Identity{old}})
 			require.NoError(t, err)
@@ -212,7 +212,7 @@ func TestRecoveredRollbackDoesNotAdoptReusedPID(t *testing.T) {
 func TestRecoveredRollbackPreservesUnknownSpawnIntentAge(t *testing.T) {
 	s, _, _ := newDestroyLifecycleServiceForTest(nil)
 	c := testRollbackCoordinator(t, s, t.TempDir())
-	task, err := c.Prepare("sandbox", namespaces.Default, "request")
+	task, err := c.Prepare("sandbox", namespaces.Default, "request", nil)
 	require.NoError(t, err)
 	unknown := time.Time{}
 	_, err = task.Remember(rollback.Evidence{SpawnIntent: &unknown})
@@ -231,7 +231,7 @@ func TestResumeRollbackEvidenceWriteFailureStopsTeardown(t *testing.T) {
 	s, _, _ := newDestroyLifecycleServiceForTest(sb)
 	dir := filepath.Join(t.TempDir(), "journal")
 	c := testRollbackCoordinator(t, s, dir)
-	task, err := c.Prepare(sb.ID, namespaces.Default, "request")
+	task, err := c.Prepare(sb.ID, namespaces.Default, "request", nil)
 	require.NoError(t, err)
 	require.NoError(t, os.RemoveAll(dir))
 	require.NoError(t, os.WriteFile(dir, nil, 0o600))
@@ -252,8 +252,9 @@ func TestDeleteJoinsResumeRollbackAndContinuesTombstoneDelete(t *testing.T) {
 	s, manager, flow := newDestroyLifecycleServiceForTest(nil)
 	manager.getErr = utils.ErrorKeyNotFound
 	c := testRollbackCoordinator(t, s, t.TempDir())
-	_, err := c.Prepare("sandbox", namespaces.Default, "request")
+	task, err := c.Prepare("sandbox", namespaces.Default, "request", nil)
 	require.NoError(t, err)
+	require.NoError(t, task.BeginAllocation())
 	rsp, err := s.Destroy(t.Context(), &cubeboxpb.DestroyCubeSandboxRequest{
 		SandboxID: "sandbox", RequestID: "delete",
 		Annotations: map[string]string{constants.AnnotationPauseDeleteTombstone: "true"},
@@ -269,7 +270,7 @@ func TestDeleteDoesNotJoinRollbackWhenFilterDoesNotMatch(t *testing.T) {
 	sb.Labels = map[string]string{"owner": "alice"}
 	s, _, flow := newDestroyLifecycleServiceForTest(sb)
 	c := testRollbackCoordinator(t, s, t.TempDir())
-	_, err := c.Prepare(sb.ID, namespaces.Default, "request")
+	_, err := c.Prepare(sb.ID, namespaces.Default, "request", nil)
 	require.NoError(t, err)
 	rsp, err := s.Destroy(t.Context(), &cubeboxpb.DestroyCubeSandboxRequest{
 		SandboxID: sb.ID, Filter: &cubeboxpb.CubeSandboxFilter{LabelSelector: map[string]string{"owner": "bob"}},
@@ -283,7 +284,7 @@ func TestDeleteDoesNotJoinRollbackWhenFilterDoesNotMatch(t *testing.T) {
 func TestDeleteJoinReservesTimeForRPCResponse(t *testing.T) {
 	s, _, flow := newDestroyLifecycleServiceForTest(nil)
 	c := testRollbackCoordinator(t, s, t.TempDir())
-	task, err := c.Prepare("sandbox", namespaces.Default, "request")
+	task, err := c.Prepare("sandbox", namespaces.Default, "request", nil)
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), deleteLifecycleResponseReserve/2)
 	defer cancel()
@@ -298,8 +299,9 @@ func TestResumeRollbackSchedulingFailuresDoNotConsumeBudget(t *testing.T) {
 			s, _, flow := newDestroyLifecycleServiceForTest(nil)
 			s.config.destroyDeadline = 30 * time.Millisecond
 			c := testRollbackCoordinator(t, s, t.TempDir())
-			task, err := c.Prepare("sandbox", namespaces.Default, "request")
+			task, err := c.Prepare("sandbox", namespaces.Default, "request", nil)
 			require.NoError(t, err)
+			require.NoError(t, task.BeginAllocation())
 			if busy == "lifecycle lock" {
 				unlock := s.sandboxLifecycleLocks.Lock("sandbox")
 				defer unlock()
@@ -322,7 +324,7 @@ func TestResumeRollbackSchedulingFailuresDoNotConsumeBudget(t *testing.T) {
 func TestFinishedResumeIsNotReactivated(t *testing.T) {
 	s, _, flow := newDestroyLifecycleServiceForTest(nil)
 	c := testRollbackCoordinator(t, s, t.TempDir())
-	task, err := c.Prepare("completed", namespaces.Default, "request")
+	task, err := c.Prepare("completed", namespaces.Default, "request", nil)
 	require.NoError(t, err)
 	require.NoError(t, c.Complete(task))
 	s.activateUnfinishedResume(t.Context(), task)
@@ -368,7 +370,7 @@ func TestResumeRollbackMissingRowStillPersistsRuntimeEvidence(t *testing.T) {
 	manager.getErr = utils.ErrorKeyNotFound
 	dir := filepath.Join(t.TempDir(), "journal")
 	c := testRollbackCoordinator(t, s, dir)
-	task, err := c.Prepare("sandbox-missing-row", namespaces.Default, "request")
+	task, err := c.Prepare("sandbox-missing-row", namespaces.Default, "request", nil)
 	require.NoError(t, err)
 	require.NoError(t, os.RemoveAll(dir))
 	require.NoError(t, os.WriteFile(dir, nil, 0o600))
@@ -458,7 +460,7 @@ func TestFinishResumeCreatePreservesOriginalErrorOnCommitFailure(t *testing.T) {
 				s, manager, _ := newDestroyLifecycleServiceForTest(nil)
 				dir := filepath.Join(t.TempDir(), "journal")
 				c := testRollbackCoordinator(t, s, dir)
-				task, err := c.Prepare("sandbox", namespaces.Default, "request")
+				task, err := c.Prepare("sandbox", namespaces.Default, "request", nil)
 				require.NoError(t, err)
 				create := &workflow.CreateContext{RollbackTask: task, RollbackCompleted: true}
 				if phase == "tombstone restore" {
@@ -477,7 +479,7 @@ func TestFinishResumeCreatePreservesOriginalErrorOnCommitFailure(t *testing.T) {
 					require.True(t, ok)
 					require.Equal(t, code, status.Code())
 				} else {
-					require.ErrorContains(t, got, "persist rollback completion")
+					require.ErrorContains(t, got, "failed to commit resume completion")
 				}
 				require.True(t, c.Current(task), "failed finalization must retain the durable cleanup owner")
 			})
@@ -492,7 +494,7 @@ func TestInitHostPreservesRollbackJournal(t *testing.T) {
 	sb := pausedTombstoneForTest()
 	recovery, err := json.Marshal(cleanPausedTombstone(sb))
 	require.NoError(t, err)
-	task, err := c.PrepareCreate(sb.ID, namespaces.Default, "request", recovery)
+	task, err := c.Prepare(sb.ID, namespaces.Default, "request", recovery)
 	require.NoError(t, err)
 	require.NoError(t, task.BeginAllocation())
 	require.NoError(t, os.WriteFile(filepath.Join(root, "runtime-file"), nil, 0600))
@@ -505,7 +507,7 @@ func TestInitHostPreservesRollbackJournal(t *testing.T) {
 	require.NotNil(t, manager.cb, "durable same-node recovery restores its PAUSED row after reset")
 	require.Equal(t, sb.ID, manager.cb.ID)
 	require.True(t, manager.cb.GetStatus().IsPaused())
-	_, err = recovered.Prepare("new-sandbox", namespaces.Default, "request")
+	_, err = recovered.Prepare("new-sandbox", namespaces.Default, "request", nil)
 	require.NoError(t, err)
 }
 
@@ -514,8 +516,9 @@ func TestResumeVisibilityAndPendingDiagnostics(t *testing.T) {
 	s, _, flow := newDestroyLifecycleServiceForTest(sb)
 	flow.destroyErr = errors.New("detach timed out at /private/host/volume: internal-storage-backend")
 	c := testRollbackCoordinator(t, s, t.TempDir())
-	_, err := c.Prepare(sb.ID, namespaces.Default, "request")
+	task, err := c.Prepare(sb.ID, namespaces.Default, "request", nil)
 	require.NoError(t, err)
+	require.NoError(t, task.BeginAllocation())
 	id := sb.ID
 	for _, req := range []*cubeboxpb.ListCubeSandboxRequest{{}, {Id: &id}} {
 		rsp, err := s.List(t.Context(), req)
@@ -541,34 +544,28 @@ func TestResumeVisibilityAndPendingDiagnostics(t *testing.T) {
 	require.Equal(t, errorcode.ErrorCode_ResumeRollbackPending, rspRet.RetCode)
 }
 
-func TestCommitFailureReportsOnlyConfirmedSynchronousVolumeRelease(t *testing.T) {
-	for _, uncertain := range []bool{false, true} {
-		t.Run(fmt.Sprintf("uncertain=%t", uncertain), func(t *testing.T) {
-			s, _, _ := newDestroyLifecycleServiceForTest(nil)
-			dir := filepath.Join(t.TempDir(), "journal")
-			c := testRollbackCoordinator(t, s, dir)
-			task, err := c.Prepare("sandbox", namespaces.Default, "request")
-			require.NoError(t, err)
-			release := &resumeVolumeReceiptFlow{}
-			s.engine.AddFlow("destroy", &workflow.Workflow{Name: "destroy", Limiter: semaphore.NewLimiter(1), Steps: []*workflow.Step{{Name: "release", Actions: []workflow.Flow{release}}}})
-			create := &workflow.CreateContext{RollbackTask: task, PluginVolumeIDs: []string{"vol-a"}, PluginVolumeAttachUncertain: uncertain}
-			require.NoError(t, os.RemoveAll(dir))
-			require.NoError(t, os.WriteFile(dir, nil, 0o600))
-			unlock := s.sandboxLifecycleLocks.Lock("sandbox")
-			defer unlock()
-			err = s.finishResumeCreate(t.Context(), create, nil)
-			require.ErrorContains(t, err, "persist rollback completion")
-			require.True(t, c.Current(task), "uncommitted state must retain the gate")
-			if uncertain {
-				require.Zero(t, release.calls)
-				require.Nil(t, create.PluginVolumeRollback, "an uncertain detach must not manufacture a release receipt")
-			} else {
-				require.Equal(t, 1, release.calls)
-				require.True(t, create.RollbackCompleted)
-				require.Equal(t, []workflow.VolumeRefEvent{{VolumeID: "vol-a", Referenced: 0}}, create.PluginVolumeRollback)
-			}
-		})
-	}
+func TestCommitFailureDoesNotRunSynchronousDestroy(t *testing.T) {
+	s, _, _ := newDestroyLifecycleServiceForTest(nil)
+	dir := filepath.Join(t.TempDir(), "journal")
+	c := testRollbackCoordinator(t, s, dir)
+	task, err := c.Prepare("sandbox", namespaces.Default, "request", nil)
+	require.NoError(t, err)
+	release := &resumeVolumeReceiptFlow{}
+	s.engine.AddFlow("destroy", &workflow.Workflow{Name: "destroy", Limiter: semaphore.NewLimiter(1), Steps: []*workflow.Step{{Name: "release", Actions: []workflow.Flow{release}}}})
+	create := &workflow.CreateContext{RollbackTask: task, PluginVolumeIDs: []string{"vol-a"}}
+	require.NoError(t, os.RemoveAll(dir))
+	require.NoError(t, os.WriteFile(dir, nil, 0o600))
+	unlock := s.sandboxLifecycleLocks.Lock("sandbox")
+	defer unlock()
+	err = s.finishResumeCreate(t.Context(), create, nil)
+	status, ok := ret.FromError(err)
+	require.True(t, ok)
+	require.Equal(t, errorcode.ErrorCode_CreateStorageFailed, status.Code())
+	require.Equal(t, "failed to commit resume completion", status.Message())
+	require.NotContains(t, status.Message(), dir)
+	require.True(t, c.Current(task), "uncommitted state must retain the gate")
+	require.Zero(t, release.calls)
+	require.False(t, create.RollbackCompleted)
 }
 
 func TestSameNodeCommitFailureKeepsAdmissionWhenEvidenceCannotBeSaved(t *testing.T) {
@@ -578,7 +575,7 @@ func TestSameNodeCommitFailureKeepsAdmissionWhenEvidenceCannotBeSaved(t *testing
 	c := testRollbackCoordinator(t, s, dir)
 	recovery, err := json.Marshal(cleanPausedTombstone(sb))
 	require.NoError(t, err)
-	task, err := c.PrepareCreate(sb.ID, namespaces.Default, "request", recovery)
+	task, err := c.Prepare(sb.ID, namespaces.Default, "request", recovery)
 	require.NoError(t, err)
 	require.NoError(t, task.BeginAllocation())
 	release := &resumeVolumeReceiptFlow{}
@@ -589,7 +586,7 @@ func TestSameNodeCommitFailureKeepsAdmissionWhenEvidenceCannotBeSaved(t *testing
 	unlock := s.sandboxLifecycleLocks.Lock(sb.ID)
 	defer unlock()
 	err = s.finishResumeCreate(t.Context(), create, nil)
-	require.ErrorContains(t, err, "persist rollback completion")
+	require.ErrorContains(t, err, "failed to commit resume completion")
 	require.Zero(t, release.calls, "same-node recovery must persist evidence before teardown")
 	require.Nil(t, create.PluginVolumeRollback, "failed evidence persistence is not a release receipt")
 	require.False(t, create.RollbackCompleted)

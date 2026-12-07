@@ -158,7 +158,7 @@ type allocationCheckingFlow struct {
 
 func (f *allocationCheckingFlow) Create(_ context.Context, opts *CreateContext) error {
 	f.calls++
-	if opts.RollbackTask.Snapshot().Allocation != rollback.AllocationStarted {
+	if !opts.RollbackTask.AllocationStarted() {
 		return errors.New("allocation was not persisted before workflow entry")
 	}
 	return nil
@@ -170,7 +170,7 @@ func TestCreatePersistsAllocationBeforeAnyWorkflowStep(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "journal")
 			c, err := rollback.New(dir, rollback.Options{Execute: func(context.Context, *rollback.Task) error { return nil }})
 			require.NoError(t, err)
-			task, err := c.PrepareCreate("sandbox", "default", "request", nil)
+			task, err := c.Prepare("sandbox", "default", "request", nil)
 			require.NoError(t, err)
 			if broken {
 				require.NoError(t, os.RemoveAll(dir))
@@ -183,7 +183,7 @@ func TestCreatePersistsAllocationBeforeAnyWorkflowStep(t *testing.T) {
 			if broken {
 				require.Error(t, err)
 				require.Zero(t, flow.calls)
-				require.Equal(t, rollback.AllocationNotStarted, task.Snapshot().Allocation)
+				require.False(t, task.AllocationStarted())
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, 1, flow.calls)

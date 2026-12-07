@@ -381,11 +381,11 @@ func TestDurableResumePreconditionDoesNotScheduleDestroy(t *testing.T) {
 	rsp, err := s.Create(t.Context(), resumeCreateRequest(paused.ID))
 	require.NoError(t, err)
 	require.Equal(t, errorcode.ErrorCode_PreConditionFailed, rsp.GetRet().GetRetCode())
-	require.False(t, coordinator.Pending(paused.ID), "the exit defer must not reactivate a rejected create")
-	require.NoError(t, coordinator.Join(t.Context(), paused.ID))
-	require.Zero(t, flow.destroyCalls)
+	require.True(t, coordinator.Pending(paused.ID), "a precondition error after allocation must keep the cleanup owner")
+	require.True(t, coordinator.Task(paused.ID).AllocationStarted())
 	recovered := testRollbackCoordinator(t, s, dir)
-	require.False(t, recovered.Pending(paused.ID), "restart must not turn a precondition rejection into teardown")
+	require.True(t, recovered.Pending(paused.ID), "restart must still clean resources allocated before the precondition error")
+	require.True(t, recovered.Task(paused.ID).AllocationStarted())
 }
 
 // A known volume release must reach the failed Create response, where Master
@@ -480,7 +480,7 @@ func TestDurableDestroyDoesNotRestorePausedRowOnPartialFailure(t *testing.T) {
 	s.cubeboxMgr.cubeboxManger = store
 	s.config = &ServicesConfig{destroyDeadline: time.Second}
 	coordinator := testRollbackCoordinator(t, s, t.TempDir())
-	task, err := coordinator.Prepare(paused.ID, "default", "request")
+	task, err := coordinator.Prepare(paused.ID, "default", "request", nil)
 	require.NoError(t, err)
 	opts := &workflow.DestroyContext{
 		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: paused.ID, IsRollBack: true},

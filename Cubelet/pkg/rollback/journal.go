@@ -11,6 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 )
 
 type journal struct{ dir string }
@@ -32,38 +35,26 @@ func openJournal(dir string, quarantine func(string, error)) (*journal, []Record
 	if err != nil {
 		return nil, nil, err
 	}
-	// Unidentifiable files are retained for offline inspection, but cannot
-	// establish ownership of any sandbox. Report them again after restart.
-	archived, err := os.ReadDir(filepath.Join(dir, "quarantine"))
-	if err != nil && !os.IsNotExist(err) {
-		return nil, nil, err
-	}
-	for _, entry := range archived {
-		if quarantine != nil {
-			quarantine("", fmt.Errorf("unidentified rollback journal %s requires inspection", entry.Name()))
-		}
-	}
 	var records []Record
 	for _, entry := range entries {
 		name := entry.Name()
-		corrupt := strings.HasSuffix(name, ".json.corrupt")
-		if !corrupt && !strings.HasSuffix(name, ".json") {
+		if entry.IsDir() || strings.HasPrefix(name, ".rollback-") {
+			continue
+		}
+		hash, corrupt, ok := parseJournalFile(name)
+		if !ok {
+			if quarantine != nil {
+				quarantine("", fmt.Errorf("ignoring unrecognized rollback journal file %s", name))
+			}
 			continue
 		}
 		path := filepath.Join(dir, name)
-		key := strings.TrimSuffix(name, ".corrupt")
-		if _, valid := journalFilenameHash(key); !valid && quarantine != nil {
-			if err := j.archiveUnidentified(path); err != nil {
-				return nil, nil, err
-			}
-			quarantine("", fmt.Errorf("unidentified rollback journal %s moved to quarantine", name))
-			continue
-		}
+		canonical := hash + ".json"
 		if corrupt {
 			if quarantine == nil {
 				return nil, nil, fmt.Errorf("quarantined rollback journal %s requires operator recovery", name)
 			}
-			quarantine(key, fmt.Errorf("quarantined journal %s requires operator recovery", name))
+			quarantine(canonical, fmt.Errorf("quarantined journal %s requires operator recovery", name))
 			continue
 		}
 		r, readErr := j.readRecord(path)
@@ -71,15 +62,12 @@ func openJournal(dir string, quarantine func(string, error)) (*journal, []Record
 			if quarantine == nil {
 				return nil, nil, readErr
 			}
-			if err := os.Rename(path, path+".corrupt"); err != nil {
-				return nil, nil, err
-			}
-			if err := j.syncDir(); err != nil {
+			if err := j.quarantineCorrupt(path); err != nil {
 				return nil, nil, err
 			}
 			// Only the filename identifies an owner. Never manufacture a gate
 			// from the embedded ID in a record that failed validation.
-			quarantine(name, readErr)
+			quarantine(canonical, readErr)
 			continue
 		}
 		records = append(records, r)
@@ -96,7 +84,7 @@ func (j *journal) readRecord(path string) (Record, error) {
 	if err := json.Unmarshal(data, &r); err != nil {
 		return r, fmt.Errorf("read rollback journal %s: %w", path, err)
 	}
-	if r.Version != 1 || r.ID == "" || path != j.path(r.ID) {
+	if r.Version != 1 || r.ID == "" || path != j.path(r.ID) || pathutil.ValidateSafeID(r.ID) != nil {
 		return r, fmt.Errorf("invalid rollback journal %s", path)
 	}
 	for _, id := range r.Evidence.Identities {
@@ -168,25 +156,48 @@ func journalFilenameHash(name string) (string, bool) {
 	return hash, err == nil && len(decoded) == sha256.Size && hash == strings.ToLower(hash)
 }
 
-func (j *journal) archiveUnidentified(path string) error {
-	dir := filepath.Join(j.dir, "quarantine")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+// quarantineCorrupt renames a damaged record without replacing an older copy.
+func (j *journal) quarantineCorrupt(path string) error {
+	base := filepath.Base(path)
+	for range 8 {
+		dest := filepath.Join(j.dir, fmt.Sprintf("%s.corrupt.%d", base, time.Now().UnixNano()))
+		if _, err := os.Stat(dest); err == nil {
+			continue
+		}
+		if err := os.Rename(path, dest); err != nil {
+			return err
+		}
+		return j.syncDir()
 	}
-	// A unique destination preserves earlier evidence with the same bad name.
-	f, err := os.CreateTemp(dir, "unidentified-*")
-	if err != nil {
-		return err
+	return fmt.Errorf("quarantine rollback journal %s", path)
+}
+
+// parseJournalFile accepts <64-hex>.json, <64-hex>.json.corrupt, and
+// <64-hex>.json.corrupt.<suffix>. Anything else is not a rollback record.
+func parseJournalFile(name string) (hash string, corrupt, ok bool) {
+	const marker = ".json.corrupt"
+	if i := strings.Index(name, marker); i > 0 {
+		hash = name[:i]
+		tail := name[i+len(marker):]
+		if tail != "" && (!strings.HasPrefix(tail, ".") || len(tail) < 2 || strings.ContainsAny(tail, `/\`)) {
+			return "", false, false
+		}
+		if !validJournalHash(hash) {
+			return "", false, false
+		}
+		return hash, true, true
 	}
-	if err := f.Close(); err != nil {
-		return err
+	if !strings.HasSuffix(name, ".json") {
+		return "", false, false
 	}
-	if err := os.Rename(path, f.Name()); err != nil {
-		os.Remove(f.Name())
-		return err
+	hash = strings.TrimSuffix(name, ".json")
+	if !validJournalHash(hash) {
+		return "", false, false
 	}
-	if err := (&journal{dir: dir}).syncDir(); err != nil {
-		return err
-	}
-	return j.syncDir()
+	return hash, false, true
+}
+
+func validJournalHash(hash string) bool {
+	decoded, err := hex.DecodeString(hash)
+	return err == nil && len(decoded) == sha256.Size && hash == strings.ToLower(hash)
 }

@@ -20,6 +20,10 @@ func TestResolveResumeIdentityBeforeCrossNodePreparation(t *testing.T) {
 			req.Annotations[constants.MasterAnnotationSnapshotCrossNode] = "true"
 			req.Annotations[constants.MasterAnnotationPauseSnapshotID] = "pause-original"
 			id, err := resolveResumeSandboxID(req)
+			if desired == "" {
+				require.ErrorContains(t, err, "requires a desired sandbox id")
+				return
+			}
 			require.NoError(t, err)
 			require.NotEmpty(t, id, "resume locking and durable preparation must not be skipped")
 			require.Equal(t, req.Annotations[constants.MasterAnnotationDesiredSandboxID], id)

@@ -136,8 +136,9 @@ func TestDestroyReturnsRollbackPendingWhileLifecycleLockIsHeld(t *testing.T) {
 			unlock := s.sandboxLifecycleLocks.Lock(id)
 			defer unlock()
 			c := testRollbackCoordinator(t, s, t.TempDir())
-			_, err := c.Prepare(id, "default", "request")
+			task, err := c.Prepare(id, "default", "request", nil)
 			require.NoError(t, err)
+			require.NoError(t, task.BeginAllocation())
 			// Keep the lock held for the entire public Destroy call, as the
 			// background rollback does while waiting for the VMM to exit.
 			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)

@@ -28,11 +28,11 @@ import (
 )
 
 var rollbackPendingGauge = promauto.NewGauge(prometheus.GaugeOpts{
-	Name: "cubelet_resume_rollback_pending", Help: "Same-ID resume tasks awaiting completion or cleanup.",
+	Name: "cubelet_resume_rollback_pending", Help: "Same-ID resume tasks whose cleanup is still unfinished.",
 })
 
 var rollbackQuarantinedGauge = promauto.NewGauge(prometheus.GaugeOpts{
-	Name: "cubelet_resume_rollback_quarantined", Help: "Quarantined rollback identities and unidentified archived files requiring operator recovery.",
+	Name: "cubelet_resume_rollback_quarantined", Help: "Quarantined rollback identities requiring operator recovery.",
 })
 
 func newResumeRollbackCoordinator(ctx context.Context, s *service, dir string) (*rollback.Coordinator, error) {
@@ -61,6 +61,14 @@ func (s *service) resumeRollbackPending(id string) bool {
 
 func (s *service) resumeCleanupPending(id string) bool {
 	return s.rollbacks != nil && s.rollbacks.Cleaning(id)
+}
+
+func (s *service) rejectIfResumeRollbackPending(r *errorcode.Ret, id string) bool {
+	if !s.resumeRollbackPending(id) {
+		return false
+	}
+	s.setResumeRollbackPending(r, id)
+	return true
 }
 
 func (s *service) setResumeRollbackPending(ret *errorcode.Ret, id string) {
@@ -110,6 +118,9 @@ func (s *service) prepareResumeRollback(ctx context.Context, id, requestID strin
 	if err != nil && !errors.Is(err, utils.ErrorKeyNotFound) && !errors.Is(err, utils.ErrorBucketNotFound) {
 		return nil, err
 	}
+	if sb != nil && sb.SandboxID != id {
+		return nil, ret.Errorf(errorcode.ErrorCode_PreConditionFailed, "sandbox id %s must be an exact match", id)
+	}
 	if sb != nil {
 		status := sb.GetStatus()
 		if status == nil || status.Get().State() != cubeboxpb.ContainerState_CONTAINER_PAUSED {
@@ -127,7 +138,7 @@ func (s *service) prepareResumeRollback(ctx context.Context, id, requestID strin
 			return nil, fmt.Errorf("encode paused rollback metadata: %w", err)
 		}
 	}
-	return s.rollbacks.PrepareCreate(id, ns, requestID, recovery)
+	return s.rollbacks.Prepare(id, ns, requestID, recovery)
 }
 
 // finishResumeCreate is the single commit point for resume intents. Known
@@ -138,17 +149,20 @@ func (s *service) finishResumeCreate(ctx context.Context, create *workflow.Creat
 	if task == nil {
 		return createErr
 	}
-	if createErr != nil && !create.RollbackCompleted && !ret.IsErrorCode(createErr, errorcode.ErrorCode_PreConditionFailed) {
+	// A precondition (or any other) error after allocation has started still owns
+	// resources. Only an untouched intent, a successful create, or a finished
+	// synchronous rollback may retire the task.
+	if createErr != nil && !create.RollbackCompleted && task.AllocationStarted() {
 		return createErr
 	}
 	commitFailure := func(err error) error {
 		log.G(ctx).Errorf("finalize resume %s failed: %v; original create error: %v", task.Snapshot().ID, err, createErr)
 		// ret.FromError only reads the outer error's status. Keep the exact
 		// original error so a secondary failure cannot replace its code.
-		if createErr != nil {
+		if createErr != nil && !isRollbackPersistErr(createErr) {
 			return createErr
 		}
-		return err
+		return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "failed to commit resume completion")
 	}
 	if createErr != nil && create.PausedTombstone != nil {
 		if err := s.cubeboxMgr.restorePausedTombstone(ctx, create.PausedTombstone, create.PausedTombstoneGuard); err != nil {
@@ -156,24 +170,21 @@ func (s *service) finishResumeCreate(ctx context.Context, create *workflow.Creat
 		}
 	}
 	if err := s.rollbacks.Complete(task); err != nil {
-		// Creation succeeded but is not committed. Give confirmed plugin
-		// attachments a best-effort synchronous compensation attempt so any
-		// proven release can settle Master's admission in this response. This
-		// may fail before Destroy: same-node Recovery must persist evidence
-		// in the same journal before it can safely release resources.
-		if createErr == nil && len(create.PluginVolumeIDs) > 0 && !create.PluginVolumeAttachUncertain {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.config.destroyDeadline)
-			cleanupErr := s.executeResumeRollbackLocked(cleanupCtx, task, create)
-			cancel()
-			if cleanupErr != nil {
-				log.G(ctx).Errorf("rollback after resume commit failure for %s remains pending: %v", task.Snapshot().ID, cleanupErr)
-			} else {
-				create.RollbackCompleted = true
-			}
-		}
 		return commitFailure(err)
 	}
+	if isRollbackPersistErr(createErr) {
+		return clientPersistErr(createErr)
+	}
 	return createErr
+}
+
+func isRollbackPersistErr(err error) bool {
+	var pe *rollback.PersistError
+	return errors.As(err, &pe)
+}
+
+func clientPersistErr(error) error {
+	return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "failed to persist resume rollback state")
 }
 
 func (s *service) activateUnfinishedResume(ctx context.Context, task *rollback.Task) {
@@ -197,12 +208,11 @@ func (s *service) executeResumeRollback(ctx context.Context, task *rollback.Task
 		return rollback.Defer(err)
 	}
 	defer unlock()
-	return s.executeResumeRollbackLocked(ctx, task, nil)
+	return s.executeResumeRollbackLocked(ctx, task)
 }
 
-// The caller holds the sandbox lifecycle lock. create is supplied only while
-// the original Create response can still carry a confirmed volume release.
-func (s *service) executeResumeRollbackLocked(ctx context.Context, task *rollback.Task, create *workflow.CreateContext) error {
+// The caller holds the sandbox lifecycle lock.
+func (s *service) executeResumeRollbackLocked(ctx context.Context, task *rollback.Task) error {
 	r := task.Snapshot()
 	if !s.rollbacks.Current(task) {
 		return nil
@@ -218,10 +228,9 @@ func (s *service) executeResumeRollbackLocked(ctx context.Context, task *rollbac
 		InstanceID: r.ID, Caller: constants.CubeboxServiceID.ID(), Callee: s.engine.ID(),
 	})
 	opts := &workflow.DestroyContext{
-		BaseWorkflowInfo:     workflow.BaseWorkflowInfo{SandboxID: r.ID, IsRollBack: true},
-		DestroyInfo:          &cubeboxpb.DestroyCubeSandboxRequest{SandboxID: r.ID, RequestID: r.RequestID},
-		Rollback:             task,
-		CreateVolumeRollback: create,
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: r.ID, IsRollBack: true},
+		DestroyInfo:      &cubeboxpb.DestroyCubeSandboxRequest{SandboxID: r.ID, RequestID: r.RequestID},
+		Rollback:         task,
 	}
 	ctx = context.WithValue(ctx, workflow.KDestroyContext, opts)
 	if err := s.prepareRollbackDestroy(ctx, task, opts); err != nil {
@@ -298,11 +307,11 @@ func waitRollbackRuntimeGone(ctx context.Context, id string, ev sandboxRuntimeEv
 	graceCtx, cancel := shimWaitContext(ctx)
 	err := waitSandboxRuntimeGone(graceCtx, id, ev)
 	cancel()
-	if err == nil || ctx.Err() != nil || len(ev.identities) == 0 {
+	if err == nil || ctx.Err() != nil || len(ev.reapable) == 0 {
 		return err
 	}
-	for _, identity := range ev.identities {
-		if err := utils.ReapProcessIdentity(ctx, identity); err != nil {
+	for _, identity := range ev.reapable {
+		if err := reapProcessIdentity(ctx, identity); err != nil {
 			return err
 		}
 		log.G(ctx).Warnf("resume rollback reaped verified runtime for %s: pid=%d start_time=%d", id, identity.Pid, identity.StartTime)
@@ -361,11 +370,11 @@ func (l *local) collectRollbackEvidence(ctx context.Context, sb *cubeboxstore.Cu
 	for _, p := range r.Evidence.Identities {
 		id := utils.ProcessIdentity{Pid: p.PID, StartTime: p.StartTime}
 		candidates = append(candidates, runtimePIDCandidate{
-			pid: p.PID, source: "the rollback journal", trusted: true, identity: &id,
+			pid: p.PID, source: "the rollback journal", trusted: true, identity: &id, reapable: p.Reapable,
 		})
 	}
 	for _, p := range r.Evidence.Unresolved {
-		c := runtimePIDCandidate{pid: p.PID, source: p.Source, trusted: p.Trusted}
+		c := runtimePIDCandidate{pid: p.PID, source: p.Source, trusted: p.Trusted, reapable: p.Reapable}
 		if p.Identity != nil {
 			id := utils.ProcessIdentity{Pid: p.Identity.PID, StartTime: p.Identity.StartTime}
 			c.identity = &id
@@ -382,11 +391,16 @@ func (l *local) collectRollbackEvidence(ctx context.Context, sb *cubeboxstore.Cu
 		ev.resolveStaleIntents(ctx, r.ID, ev.intentTTL)
 	}
 	e := rollback.Evidence{SpawnIntent: ev.spawnIntent}
+	reapable := map[utils.ProcessIdentity]struct{}{}
+	for _, id := range ev.reapable {
+		reapable[id] = struct{}{}
+	}
 	for _, id := range ev.identities {
-		e.Identities = append(e.Identities, rollback.Identity{PID: id.Pid, StartTime: id.StartTime})
+		_, ok := reapable[id]
+		e.Identities = append(e.Identities, rollback.Identity{PID: id.Pid, StartTime: id.StartTime, Reapable: ok})
 	}
 	for _, c := range ev.unresolvedPIDs {
-		p := rollback.Candidate{PID: c.pid, Source: c.source, Trusted: c.trusted}
+		p := rollback.Candidate{PID: c.pid, Source: c.source, Trusted: c.trusted, Reapable: c.reapable}
 		if c.identity != nil {
 			p.Identity = &rollback.Identity{PID: c.identity.Pid, StartTime: c.identity.StartTime}
 		}
@@ -397,8 +411,13 @@ func (l *local) collectRollbackEvidence(ctx context.Context, sb *cubeboxstore.Cu
 		return ev, fmt.Errorf("persist rollback runtime evidence: %w", err)
 	}
 	ev.identities = nil
+	ev.reapable = nil
 	for _, id := range merged.Identities {
-		ev.identities = append(ev.identities, utils.ProcessIdentity{Pid: id.PID, StartTime: id.StartTime})
+		pi := utils.ProcessIdentity{Pid: id.PID, StartTime: id.StartTime}
+		ev.identities = append(ev.identities, pi)
+		if id.Reapable {
+			ev.reapable = append(ev.reapable, pi)
+		}
 	}
 	return ev, nil
 }

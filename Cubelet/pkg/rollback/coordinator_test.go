@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,7 +31,7 @@ func mustCoordinator(t *testing.T, dir string, opts Options) *Coordinator {
 
 func mustPrepare(t *testing.T, c *Coordinator, id string) *Task {
 	t.Helper()
-	task, err := c.Prepare(id, "default", "request")
+	task, err := c.Prepare(id, "default", "request", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,6 +49,9 @@ func TestJournalRecoversCreateIntentAndRuntimeEvidence(t *testing.T) {
 		SpawnIntent: &intent,
 	}
 	if _, err := task.Remember(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := task.BeginAllocation(); err != nil {
 		t.Fatal(err)
 	}
 	// No Activate: emulate a crash after create started, before failover.
@@ -97,7 +101,7 @@ func TestJournalFailurePreventsAdmissionAndEvidenceLoss(t *testing.T) {
 	if !c.Pending("sandbox") || len(task.Snapshot().Evidence.Identities) != 1 {
 		t.Fatal("in-memory safety evidence was discarded")
 	}
-	if _, err := c.Prepare("new", "default", "request"); err == nil {
+	if _, err := c.Prepare("new", "default", "request", nil); err == nil {
 		t.Fatal("must not allocate resources without a durable intent")
 	}
 	if c.Pending("new") {
@@ -123,6 +127,9 @@ func TestTransientSchedulingDoesNotQuarantineAndDeleteBypassesDelay(t *testing.T
 		},
 	})
 	task := mustPrepare(t, c, "sandbox")
+	if err := task.BeginAllocation(); err != nil {
+		t.Fatal(err)
+	}
 	for range 65 {
 		if c.Join(t.Context(), "sandbox") == nil {
 			t.Fatal("expected deferred cleanup")
@@ -170,7 +177,10 @@ func TestConcurrentDeleteJoinsOneCleanupAndCancellationDoesNotStopIt(t *testing.
 			return ctx.Err()
 		}
 	}})
-	mustPrepare(t, c, "sandbox")
+	task := mustPrepare(t, c, "sandbox")
+	if err := task.BeginAllocation(); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.Activate("sandbox"); err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +259,11 @@ func TestRetryDriverSurvivesPanickingIteration(t *testing.T) {
 	task = mustPrepare(t, c, "sandbox")
 	task.mu.Lock()
 	task.record.Preparing = false
+	task.preparing.Store(false)
 	task.mu.Unlock()
+	if err := task.BeginAllocation(); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-executed:
 	case <-time.After(time.Second):
@@ -266,6 +280,9 @@ func TestExecutorPanicKeepsDurableTaskAndAllowsRetry(t *testing.T) {
 		return nil
 	}})
 	task := mustPrepare(t, c, "sandbox")
+	if err := task.BeginAllocation(); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.Join(t.Context(), "sandbox"); err == nil {
 		t.Fatal("panic treated as cleanup success")
 	}
@@ -279,7 +296,9 @@ func TestExecutorPanicKeepsDurableTaskAndAllowsRetry(t *testing.T) {
 
 func TestCorruptJournalFailsClosed(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "corrupt.json"), []byte("{"), 0o600); err != nil {
+	c := mustCoordinator(t, dir, Options{})
+	mustPrepare(t, c, "broken")
+	if err := os.WriteFile(c.store.(*journal).path("broken"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := New(dir, Options{Execute: func(context.Context, *Task) error { return nil }}); err == nil {
@@ -366,7 +385,7 @@ func TestRecoveryDataIsDurableBeforeCreateAndDetachedFromCaller(t *testing.T) {
 	dir := t.TempDir()
 	c := mustCoordinator(t, dir, Options{})
 	data := []byte(`{"paused":"original"}`)
-	task, err := c.PrepareWithRecovery("sandbox", "default", "request", data)
+	task, err := c.Prepare("sandbox", "default", "request", data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +424,7 @@ func TestPendingReadsDoNotWaitForJournalIO(t *testing.T) {
 				if completing {
 					done <- c.Complete(task)
 				} else {
-					_, err := c.Prepare("new", "default", "request")
+					_, err := c.Prepare("new", "default", "request", nil)
 					done <- err
 				}
 			}()
@@ -469,6 +488,9 @@ func TestRetiredExecutorFailureCannotRewriteJournal(t *testing.T) {
 				OnFailure: func(Record, error) { failures.Add(1) },
 			})
 			old := mustPrepare(t, c, "sandbox")
+			if err := old.BeginAllocation(); err != nil {
+				t.Fatal(err)
+			}
 			done := c.start(old, true)
 			var once sync.Once
 			unblock := func() { once.Do(func() { close(release) }) }
@@ -478,7 +500,7 @@ func TestRetiredExecutorFailureCannotRewriteJournal(t *testing.T) {
 				t.Fatal(err)
 			}
 			if replacement {
-				if _, err := c.Prepare("sandbox", "new-namespace", "new-request"); err != nil {
+				if _, err := c.Prepare("sandbox", "new-namespace", "new-request", nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -524,14 +546,14 @@ func TestUnrelatedJournalWritesDoNotSerialize(t *testing.T) {
 	blocked := perIDBlockingJournal{c.store, make(chan struct{}), make(chan struct{})}
 	c.store = blocked
 	slowDone := make(chan error, 1)
-	go func() { _, err := c.Prepare("slow", "default", "slow"); slowDone <- err }()
+	go func() { _, err := c.Prepare("slow", "default", "slow", nil); slowDone <- err }()
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(blocked.release) }) }
 	t.Cleanup(func() { unblock(); <-slowDone })
 	<-blocked.started
 	fastDone := make(chan error, 1)
 	go func() {
-		task, err := c.Prepare("fast", "default", "fast")
+		task, err := c.Prepare("fast", "default", "fast", nil)
 		if err == nil {
 			_, err = task.Remember(Evidence{})
 		}
@@ -557,7 +579,7 @@ func TestRecoveredCreateOnlyDestroysAfterAllocationStarted(t *testing.T) {
 		t.Run(map[bool]string{false: "untouched", true: "allocating"}[started], func(t *testing.T) {
 			dir := t.TempDir()
 			c := mustCoordinator(t, dir, Options{})
-			task, err := c.PrepareCreate("sandbox", "default", "request", nil)
+			task, err := c.Prepare("sandbox", "default", "request", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -588,7 +610,7 @@ func TestJournalRecreatesRemovedDirectory(t *testing.T) {
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Prepare("sandbox", "default", "request"); err != nil {
+	if _, err := c.Prepare("sandbox", "default", "request", nil); err != nil {
 		t.Fatal(err)
 	}
 	if !mustCoordinator(t, dir, Options{}).Pending("sandbox") {
@@ -610,7 +632,7 @@ func TestQuarantinedJournalKeepsGateWithoutBlockingHealthyTasks(t *testing.T) {
 		if !c.Pending("broken") || !c.Quarantined("broken") || c.QuarantinedCount() != 1 {
 			t.Fatal("quarantine lost its safety gate")
 		}
-		if _, err := c.Prepare("broken", "default", "retry"); err == nil {
+		if _, err := c.Prepare("broken", "default", "retry", nil); err == nil {
 			t.Fatal("corrupt intent admitted a new create")
 		}
 		if err := c.Join(t.Context(), "broken"); err == nil {
@@ -623,7 +645,7 @@ func TestQuarantinedJournalKeepsGateWithoutBlockingHealthyTasks(t *testing.T) {
 	if err := c.Join(t.Context(), "healthy"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Prepare("unrelated", "default", "new"); err != nil {
+	if _, err := c.Prepare("unrelated", "default", "new", nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -640,26 +662,27 @@ func TestUnidentifiedQuarantineDoesNotGateNode(t *testing.T) {
 	for range 2 {
 		var alerts int
 		c = mustCoordinator(t, dir, Options{QuarantineCorrupt: true, OnDriverError: func(error) { alerts++ }})
-		if c.QuarantinedCount() != 2 || alerts != 2 {
+		if c.QuarantinedCount() != 0 || alerts != 2 {
 			t.Fatalf("count=%d alerts=%d", c.QuarantinedCount(), alerts)
 		}
 		for _, id := range []string{"healthy", "unrelated"} {
 			if c.Quarantined(id) || c.Cleaning(id) && id == "unrelated" {
-				t.Fatalf("unidentified evidence gated %s", id)
+				t.Fatalf("unrecognized file gated %s", id)
 			}
 		}
 		if c.Task("healthy") == nil {
 			t.Fatal("healthy recovery discarded")
 		}
-		files, err := os.ReadDir(filepath.Join(dir, "quarantine"))
-		if err != nil || len(files) != 2 {
-			t.Fatalf("archive: %v %d", err, len(files))
+		for _, name := range []string{"invalid.json", "also-invalid.json.corrupt"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+				t.Fatalf("unrecognized file was moved: %s: %v", name, err)
+			}
 		}
 	}
 	if err := c.Join(t.Context(), "healthy"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Prepare("unrelated", "default", "new"); err != nil {
+	if _, err := c.Prepare("unrelated", "default", "new", nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -690,32 +713,96 @@ func TestMismatchedJournalOnlyGatesFilenameOwner(t *testing.T) {
 	}
 }
 
-func TestAllocationStateJournalCompatibility(t *testing.T) {
-	for _, tc := range []struct {
-		raw  string
-		want AllocationState
-	}{
-		{`{}`, AllocationUnknown}, {`{"allocation_started":null}`, AllocationUnknown},
-		{`{"allocation_started":false}`, AllocationNotStarted}, {`{"allocation_started":true}`, AllocationStarted},
-	} {
-		var r Record
-		if err := json.Unmarshal([]byte(tc.raw), &r); err != nil {
-			t.Fatal(err)
-		}
-		if r.Allocation != tc.want {
-			t.Fatalf("%s decoded as %d", tc.raw, r.Allocation)
-		}
-		data, err := json.Marshal(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var back Record
-		if err := json.Unmarshal(data, &back); err != nil || back.Allocation != tc.want {
-			t.Fatalf("round trip: %s %v", data, err)
+func TestAllocationStartedIsABoolean(t *testing.T) {
+	var missing Record
+	if err := json.Unmarshal([]byte(`{}`), &missing); err != nil || missing.AllocationStarted {
+		t.Fatalf("missing marker must mean allocation has not started: %+v %v", missing, err)
+	}
+	data, err := json.Marshal(Record{Version: 1, ID: "sandbox", AllocationStarted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started Record
+	if err := json.Unmarshal(data, &started); err != nil || !started.AllocationStarted {
+		t.Fatal(err)
+	}
+}
+
+func TestRememberMergesIdentityWithoutDuplicatingReapable(t *testing.T) {
+	c := mustCoordinator(t, t.TempDir(), Options{})
+	task := mustPrepare(t, c, "sandbox")
+	first := Evidence{Identities: []Identity{{PID: 7, StartTime: 9}}}
+	if _, err := task.Remember(first); err != nil {
+		t.Fatal(err)
+	}
+	second := Evidence{Identities: []Identity{{PID: 7, StartTime: 9, Reapable: true}}}
+	merged, err := task.Remember(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(merged.Identities) != 1 || !merged.Identities[0].Reapable {
+		t.Fatalf("merged = %+v", merged.Identities)
+	}
+}
+
+func TestJoinedRealErrorStillConsumesFailureBudget(t *testing.T) {
+	c := mustCoordinator(t, t.TempDir(), Options{FastAttempts: 1, Execute: func(context.Context, *Task) error {
+		return errors.Join(Defer(errors.New("lock busy")), errors.New("storage failed"))
+	}})
+	task := mustPrepare(t, c, "sandbox")
+	if err := task.BeginAllocation(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Join(t.Context(), "sandbox"); err == nil {
+		t.Fatal("joined real failure was ignored")
+	}
+	if task.Snapshot().Failures != 1 {
+		t.Fatalf("failures=%d", task.Snapshot().Failures)
+	}
+}
+
+func TestCorruptJournalKeepsEarlierEvidence(t *testing.T) {
+	dir := t.TempDir()
+	c := mustCoordinator(t, dir, Options{})
+	mustPrepare(t, c, "broken")
+	j := c.store.(*journal)
+	path := j.path("broken")
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(dir, Options{QuarantineCorrupt: true, Execute: func(context.Context, *Task) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	older, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corrupt []string
+	for _, e := range older {
+		if strings.Contains(e.Name(), ".json.corrupt.") {
+			corrupt = append(corrupt, e.Name())
 		}
 	}
-	var r Record
-	if err := json.Unmarshal([]byte(`{"allocation_started":"invalid"}`), &r); err == nil {
-		t.Fatal("invalid state accepted")
+	if len(corrupt) != 1 {
+		t.Fatalf("corrupt copies = %v", corrupt)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(dir, Options{QuarantineCorrupt: true, Execute: func(context.Context, *Task) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	again, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range again {
+		if strings.Contains(e.Name(), ".json.corrupt.") {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("corrupt copies = %d, earlier evidence was replaced", n)
 	}
 }

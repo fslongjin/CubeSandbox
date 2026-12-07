@@ -198,7 +198,9 @@ func cachedSandboxHostIPWith(ctx context.Context, sandboxID string,
 }
 
 // An empty node response is not proof of absence when the pause view could
-// not be read: Cubelet also hides normal, uncommitted resumes.
+// not be read. Cubelet hides a row only while failed-resume cleanup is in
+// progress; a normal in-progress resume stays visible. Master may still render
+// a paused sandbox from its pause binding when the node returns no row.
 func checkSandboxInfoFound(rsp *types.GetCubeSandboxRes, bindingErr error) bool {
 	if len(rsp.Data) > 0 {
 		return true

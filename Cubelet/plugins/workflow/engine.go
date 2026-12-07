@@ -562,6 +562,15 @@ func (e *Engine) run(do string, ctx context.Context, opts ReqContext) (err error
 		}
 
 		defer flow.Limiter.Release()
+		// Persist allocation only after a create slot is held, and before any
+		// step can replace the PAUSED row or acquire resources.
+		if flow_create == do {
+			if task := opts.(*CreateContext).RollbackTask; task != nil {
+				if err := task.BeginAllocation(); err != nil {
+					return err
+				}
+			}
+		}
 
 		var continueCancel context.CancelFunc
 		defer func() {
@@ -885,13 +894,6 @@ func (e *Engine) Init(ctx context.Context, opts *InitInfo) error {
 }
 
 func (e *Engine) Create(ctx context.Context, opts *CreateContext) error {
-	// Every workflow entry must persist this before any step can replace the
-	// PAUSED row or allocate resources; saveCreateRow would already be too late.
-	if opts != nil && opts.RollbackTask != nil {
-		if err := opts.RollbackTask.BeginAllocation(); err != nil {
-			return err
-		}
-	}
 	return e.run(flow_create, ctx, opts)
 }
 
